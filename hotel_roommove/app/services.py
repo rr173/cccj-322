@@ -16,10 +16,14 @@ import json
 import uuid
 from datetime import datetime, timedelta
 
+from .allocations import FeasibilityError, evaluate_guarantees
 from .errors import ApiError
 from .planner import PlanError, plan_steps
 
 ACTIVE_BATCH = ("PLANNED", "IN_PROGRESS")
+ACTIVE_GUARANTEE = ("HELD",)
+# 固定房间时段的最早起点：表示“当前就已占用，一直到离店”
+MIN_DT = datetime.min
 
 
 def new_id(prefix: str) -> str:
@@ -137,14 +141,152 @@ class HotelService:
             return g["last_room_id"] == target
         return False
 
+    # ---------------- 担保容量：固定房间时段 + 统一兑现判定 ----------------
+
+    def _all_rooms_spec(self, conn):
+        return [
+            {
+                "room_id": r["room_id"],
+                "room_type": r["room_type"],
+                "features": json.loads(r["features"] or "[]"),
+            }
+            for r in conn.execute("SELECT room_id, room_type, features FROM rooms ORDER BY room_id")
+        ]
+
+    def _held_guarantees_spec(self, conn, exclude_guarantee_id=None):
+        """所有未结束（HELD）担保；可排除正在改期的那一份（按新参数试算）。"""
+        rows = conn.execute(
+            "SELECT guarantee_id, room_type, features, arrival_time, departure_time "
+            "FROM guarantees WHERE status='HELD' ORDER BY guarantee_id"
+        )
+        out = []
+        for r in rows:
+            if r["guarantee_id"] == exclude_guarantee_id:
+                continue
+            out.append({
+                "guarantee_id": r["guarantee_id"],
+                "room_type": r["room_type"],
+                "features": json.loads(r["features"] or "[]"),
+                "arrival_time": parse_dt(r["arrival_time"]),
+                "departure_time": parse_dt(r["departure_time"]),
+            })
+        return out
+
+    def fixed_room_intervals(self, conn, exclude_batch_id=None):
+        """当前所有“已锁定房号”的占房/保留时段。
+
+        ① 实际占房：在店组（含已落定的担保入住）当前房间，计至其计划离店；
+        ② 现有固定房号到达区间：DUE_IN 组 assigned_room 上 [arrival, planned_departure)；
+        ③ 有效换房批次最终目标房：保留至对应组计划离店；
+        ④ 有效换房批次周转房：保留至该批最晚计划离店。
+        未确认换房不腾空房间——在店组仍按 ① 计在原房，故天然不会被当作空位。
+        """
+        intervals = []
+        for g in conn.execute(
+            "SELECT current_room_id, planned_departure FROM groups "
+            "WHERE status='IN_HOUSE' AND current_room_id IS NOT NULL"
+        ):
+            intervals.append((g["current_room_id"], MIN_DT, parse_dt(g["planned_departure"])))
+        for g in conn.execute(
+            "SELECT assigned_room_id, arrival_time, planned_departure FROM groups "
+            "WHERE status='DUE_IN' AND assigned_room_id IS NOT NULL"
+        ):
+            intervals.append((
+                g["assigned_room_id"],
+                parse_dt(g["arrival_time"]),
+                parse_dt(g["planned_departure"]),
+            ))
+        if exclude_batch_id:
+            target_rows = conn.execute(
+                "SELECT ba.final_target_room_id AS room, g.planned_departure AS dep "
+                "FROM batch_assignments ba "
+                "JOIN batches b ON b.batch_id=ba.batch_id "
+                "JOIN groups g ON g.group_id=ba.group_id "
+                "WHERE b.status IN ('PLANNED','IN_PROGRESS') AND ba.batch_id<>?",
+                (exclude_batch_id,),
+            )
+        else:
+            target_rows = conn.execute(
+                "SELECT ba.final_target_room_id AS room, g.planned_departure AS dep "
+                "FROM batch_assignments ba "
+                "JOIN batches b ON b.batch_id=ba.batch_id "
+                "JOIN groups g ON g.group_id=ba.group_id "
+                "WHERE b.status IN ('PLANNED','IN_PROGRESS')"
+            )
+        for r in target_rows:
+            intervals.append((r["room"], MIN_DT, parse_dt(r["dep"])))
+        if exclude_batch_id:
+            buffer_rows = conn.execute(
+                "SELECT bb.room_id AS room, MAX(g.planned_departure) AS maxdep "
+                "FROM batch_buffers bb "
+                "JOIN batches b ON b.batch_id=bb.batch_id "
+                "JOIN batch_assignments ba ON ba.batch_id=b.batch_id "
+                "JOIN groups g ON g.group_id=ba.group_id "
+                "WHERE b.status IN ('PLANNED','IN_PROGRESS') AND bb.batch_id<>? "
+                "GROUP BY bb.batch_id, bb.room_id",
+                (exclude_batch_id,),
+            )
+        else:
+            buffer_rows = conn.execute(
+                "SELECT bb.room_id AS room, MAX(g.planned_departure) AS maxdep "
+                "FROM batch_buffers bb "
+                "JOIN batches b ON b.batch_id=bb.batch_id "
+                "JOIN batch_assignments ba ON ba.batch_id=b.batch_id "
+                "JOIN groups g ON g.group_id=ba.group_id "
+                "WHERE b.status IN ('PLANNED','IN_PROGRESS') "
+                "GROUP BY bb.batch_id, bb.room_id"
+            )
+        for r in buffer_rows:
+            intervals.append((r["room"], MIN_DT, parse_dt(r["maxdep"])))
+        return intervals
+
+    def assert_guarantees_feasible(
+        self, conn, *, extra_guarantee=None, exclude_guarantee_id=None,
+        extra_fixed=None, exclude_batch_id=None,
+    ):
+        """统一兑现判定：所有未结束担保必须能同时兑现，否则抛 409/422。
+
+        extra_guarantee: 试算时新增/改期后的担保 dict（exclude_guarantee_id 给旧 id）。
+        extra_fixed: 试算时额外计入的固定房间时段 [(room, start_dt, end_dt)]，
+                     用于“尚未落库”的到达/换房占用，保证判断与生效一致。
+        """
+        guarantees = self._held_guarantees_spec(conn, exclude_guarantee_id)
+        if extra_guarantee:
+            guarantees.append(extra_guarantee)
+        fixed = self.fixed_room_intervals(conn, exclude_batch_id=exclude_batch_id)
+        if extra_fixed:
+            fixed.extend(extra_fixed)
+        rooms = self._all_rooms_spec(conn)
+        try:
+            feasible, reasons, _ = evaluate_guarantees(guarantees, rooms, fixed)
+        except FeasibilityError as e:
+            raise ApiError(422, list(e.args[0]) if isinstance(e.args[0], list) else [str(e)])
+        if not feasible:
+            raise ApiError(422, reasons)
+        return True
+
+    def guarantee_assignment(self, conn):
+        """当前 HELD 担保的一种可行整房分配（供查询展示，不代表锁定房号）。"""
+        guarantees = self._held_guarantees_spec(conn)
+        fixed = self.fixed_room_intervals(conn)
+        rooms = self._all_rooms_spec(conn)
+        feasible, _, assignment = evaluate_guarantees(guarantees, rooms, fixed)
+        return feasible, assignment
+
     # ---------------- 房间 ----------------
 
-    def create_room(self, room_id, clean=True):
+    def create_room(self, room_id, clean=True, room_type=None, features=None):
         with self.db.tx() as conn:
             if conn.execute("SELECT 1 FROM rooms WHERE room_id=?", (room_id,)).fetchone():
                 raise ApiError(409, f"房间 {room_id} 已存在")
-            conn.execute("INSERT INTO rooms(room_id, clean) VALUES (?,?)", (room_id, 1 if clean else 0))
-            self.log(conn, "ROOM_CREATED", f"房间 {room_id} 建档", room_id=room_id)
+            feats = list(dict.fromkeys(features or []))
+            conn.execute(
+                "INSERT INTO rooms(room_id, clean, room_type, features) VALUES (?,?,?,?)",
+                (room_id, 1 if clean else 0, room_type, json.dumps(feats, ensure_ascii=False)),
+            )
+            self.log(conn, "ROOM_CREATED",
+                     f"房间 {room_id} 建档（房型 {room_type or '不限'}，设施 {feats or '无'}）",
+                     room_id=room_id)
             return self.room_view(conn, self.get_room(conn, room_id))
 
     def room_view(self, conn, r):
@@ -156,6 +298,8 @@ class HotelService:
         ).fetchone()
         return {
             "room_id": r["room_id"],
+            "room_type": r["room_type"],
+            "features": json.loads(r["features"] or "[]"),
             "clean": bool(r["clean"]),
             "blocked": bool(r["blocked"]),
             "block_reason": r["block_reason"],
@@ -197,6 +341,11 @@ class HotelService:
                 reserved = self.reserved_rooms(conn)
                 if p.current_room_id in reserved:
                     raise ApiError(409, f"房间 {p.current_room_id} 已被未完结批次 {reserved[p.current_room_id]} 预留")
+                # 直接办入住同样不能挤掉已承诺担保：计入实际占房至计划离店后试算
+                self.assert_guarantees_feasible(
+                    conn,
+                    extra_fixed=[(p.current_room_id, MIN_DT, parse_dt(dep))],
+                )
                 status, cur, assigned, arr = "IN_HOUSE", p.current_room_id, None, None
             else:
                 if not p.assigned_room_id or not p.arrival_time:
@@ -249,6 +398,11 @@ class HotelService:
                 ):
                     if arr < r["maxdep"]:
                         raise ApiError(409, f"房间 {p.assigned_room_id} 已被批次 {r['batch_id']} 指定为周转房")
+                # 不得挤掉已承诺的住宿担保：把本次固定房号到达计入后再做全局兑现判定
+                self.assert_guarantees_feasible(
+                    conn,
+                    extra_fixed=[(p.assigned_room_id, parse_dt(arr), parse_dt(dep))],
+                )
                 status, cur, assigned = "DUE_IN", None, p.assigned_room_id
 
             conn.execute(
@@ -273,6 +427,9 @@ class HotelService:
 
     def group_view(self, conn, g):
         companions = json.loads(g["companions"])
+        guarantee = conn.execute(
+            "SELECT guarantee_id, status FROM guarantees WHERE group_id=?", (g["group_id"],)
+        ).fetchone()
         return {
             "group_id": g["group_id"],
             "primary_guest": g["primary_guest"],
@@ -285,6 +442,7 @@ class HotelService:
             "arrival_time": g["arrival_time"],
             "planned_departure": g["planned_departure"],
             "departed_at": g["departed_at"],
+            "guarantee_id": guarantee["guarantee_id"] if guarantee else None,
         }
 
     def list_groups(self):
@@ -296,7 +454,10 @@ class HotelService:
             return self.group_view(conn, self.get_group(conn, group_id))
 
     def guest_view(self, group_id):
-        """住客视角：只反映已确认交接后的实际房间；待执行换房不显示为已搬。"""
+        """住客视角：只反映已确认交接后的实际房间；待执行换房不显示为已搬。
+
+        担保（GUARANTEED）阶段没有任何房号，绝不显示虚假的实际房间。
+        """
         with self.db.read() as conn:
             g = self.get_group(conn, group_id)
             pending = conn.execute(
@@ -314,14 +475,320 @@ class HotelService:
                     "effective": False,
                     "note": "换房安排尚未生效，当前房间以实际房位为准",
                 }
+            guarantee = conn.execute(
+                "SELECT * FROM guarantees WHERE group_id=? AND status='HELD'", (group_id,)
+            ).fetchone()
+            guarantee_notice = None
+            if guarantee:
+                guarantee_notice = {
+                    "guarantee_id": guarantee["guarantee_id"],
+                    "arrival_time": guarantee["arrival_time"],
+                    "departure_time": guarantee["departure_time"],
+                    "room_type": guarantee["room_type"],
+                    "features": json.loads(guarantee["features"] or "[]"),
+                    "note": "住宿担保尚未落定房号，到店后由前台安排符合要求的实际房间",
+                }
             return {
                 "group_id": g["group_id"],
                 "guests": [g["primary_guest"]] + json.loads(g["companions"]),
                 "status": g["status"],
                 "current_room_id": g["current_room_id"],
-                "current_room_effective": True,
+                "current_room_effective": g["current_room_id"] is not None,
                 "planned_departure": g["planned_departure"],
                 "pending_move": move_notice,
+                "guarantee": guarantee_notice,
+            }
+
+    # ---------------- 住宿担保 ----------------
+
+    def get_guarantee(self, conn, guarantee_id):
+        r = conn.execute(
+            "SELECT * FROM guarantees WHERE guarantee_id=?", (guarantee_id,)
+        ).fetchone()
+        if not r:
+            raise ApiError(404, f"担保 {guarantee_id} 不存在")
+        return r
+
+    def guarantee_view(self, conn, r, assignment=None):
+        g = self.get_group(conn, r["group_id"])
+        return {
+            "guarantee_id": r["guarantee_id"],
+            "group_id": r["group_id"],
+            "guests": [g["primary_guest"]] + json.loads(g["companions"]),
+            "status": r["status"],
+            "room_type": r["room_type"],
+            "features": json.loads(r["features"] or "[]"),
+            "arrival_time": r["arrival_time"],
+            "departure_time": r["departure_time"],
+            "checked_in_room_id": r["checked_in_room_id"],
+            "checked_in_at": r["checked_in_at"],
+            "cancelled_at": r["cancelled_at"],
+            "expired_at": r["expired_at"],
+            "created_at": r["created_at"],
+            "updated_at": r["updated_at"],
+            # 可行分配仅用于展示“能兑现”，绝不代表已锁定房号
+            "feasible_room_id_example": (assignment or {}).get(r["guarantee_id"])
+            if r["status"] == "HELD" else None,
+        }
+
+    def create_guarantee(self, p):
+        with self.db.tx() as conn:
+            now = self.now(conn)
+            now_dt = parse_dt(now)
+            gid = p.group_id or new_id("G")
+            guarantee_id = p.guarantee_id or new_id("GR")
+            if conn.execute("SELECT 1 FROM groups WHERE group_id=?", (gid,)).fetchone():
+                raise ApiError(409, f"住客组 {gid} 已存在")
+            if conn.execute("SELECT 1 FROM guarantees WHERE guarantee_id=?",
+                            (guarantee_id,)).fetchone():
+                raise ApiError(409, f"担保 {guarantee_id} 已存在")
+            arr = fmt(parse_dt(p.arrival_time, "到店时间"))
+            dep = fmt(parse_dt(p.departure_time, "离店时间"))
+            if parse_dt(arr) < now_dt:
+                raise ApiError(400, f"到店时间 {arr} 早于当前模拟时间 {now}，不能登记过去的担保")
+            if parse_dt(dep) <= parse_dt(arr):
+                raise ApiError(400, "离店时间必须晚于到店时间（半开区间）")
+            feats = list(dict.fromkeys(p.features or []))
+
+            # 判断与生效一致：先在同一事务内做全局兑现判定，通过才落库
+            extra = {
+                "guarantee_id": guarantee_id,
+                "room_type": p.room_type,
+                "features": feats,
+                "arrival_time": parse_dt(arr),
+                "departure_time": parse_dt(dep),
+            }
+            self.assert_guarantees_feasible(conn, extra_guarantee=extra)
+
+            conn.execute(
+                "INSERT INTO groups(group_id, primary_guest, companions, status, "
+                "planned_departure, created_at) VALUES (?,?,?, 'GUARANTEED', ?, ?)",
+                (gid, p.primary_guest,
+                 json.dumps(p.companions or [], ensure_ascii=False), dep, now),
+            )
+            conn.execute(
+                "INSERT INTO guarantees(guarantee_id, group_id, status, room_type, features, "
+                "arrival_time, departure_time, created_at, updated_at) "
+                "VALUES (?,?, 'HELD', ?,?,?,?,?,?)",
+                (guarantee_id, gid, p.room_type,
+                 json.dumps(feats, ensure_ascii=False), arr, dep, now, now),
+            )
+            self.log(conn, "GUARANTEE_CREATED",
+                     f"担保 {guarantee_id}（住客组 {gid}，{p.primary_guest} 一行）登记："
+                     f"{arr}~{dep}，房型 {p.room_type or '不限'}，设施 {feats or '无'}；不锁定房号",
+                     group_id=gid)
+            _, assignment = self.guarantee_assignment(conn)
+            return self.guarantee_view(conn, self.get_guarantee(conn, guarantee_id), assignment)
+
+    def list_guarantees(self, status=None):
+        with self.db.read() as conn:
+            _, assignment = self.guarantee_assignment(conn)
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM guarantees WHERE status=? ORDER BY arrival_time, guarantee_id",
+                    (status,),
+                )
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM guarantees ORDER BY arrival_time, guarantee_id"
+                )
+            return [self.guarantee_view(conn, r, assignment) for r in rows]
+
+    def get_guarantee_view(self, guarantee_id):
+        with self.db.read() as conn:
+            _, assignment = self.guarantee_assignment(conn)
+            return self.guarantee_view(conn, self.get_guarantee(conn, guarantee_id), assignment)
+
+    def reschedule_guarantee(self, guarantee_id, arrival_time, departure_time):
+        with self.db.tx() as conn:
+            r = self.get_guarantee(conn, guarantee_id)
+            now = self.now(conn)
+            now_dt = parse_dt(now)
+            if r["status"] != "HELD":
+                raise ApiError(409, f"担保状态为 {r['status']}，仅有效（HELD）担保可以改期")
+            arr = fmt(parse_dt(arrival_time, "到店时间"))
+            dep = fmt(parse_dt(departure_time, "离店时间"))
+            if parse_dt(arr) < now_dt:
+                raise ApiError(400, f"到店时间 {arr} 早于当前模拟时间 {now}，不能改期到过去")
+            if parse_dt(dep) <= parse_dt(arr):
+                raise ApiError(400, "离店时间必须晚于到店时间（半开区间）")
+
+            # 排除自身、按新区间试算；判定失败直接抛出，原担保保持不变
+            extra = {
+                "guarantee_id": guarantee_id,
+                "room_type": r["room_type"],
+                "features": json.loads(r["features"] or "[]"),
+                "arrival_time": parse_dt(arr),
+                "departure_time": parse_dt(dep),
+            }
+            self.assert_guarantees_feasible(
+                conn, extra_guarantee=extra, exclude_guarantee_id=guarantee_id
+            )
+
+            conn.execute(
+                "UPDATE guarantees SET arrival_time=?, departure_time=?, updated_at=? "
+                "WHERE guarantee_id=?",
+                (arr, dep, now, guarantee_id),
+            )
+            conn.execute(
+                "UPDATE groups SET planned_departure=? WHERE group_id=?",
+                (dep, r["group_id"]),
+            )
+            self.log(conn, "GUARANTEE_RESCHEDULED",
+                     f"担保 {guarantee_id} 改期：{r['arrival_time']}~{r['departure_time']} -> {arr}~{dep}",
+                     group_id=r["group_id"])
+            _, assignment = self.guarantee_assignment(conn)
+            return self.guarantee_view(conn, self.get_guarantee(conn, guarantee_id), assignment)
+
+    def cancel_guarantee(self, guarantee_id, reason=None):
+        with self.db.tx() as conn:
+            r = self.get_guarantee(conn, guarantee_id)
+            now = self.now(conn)
+            if r["status"] != "HELD":
+                raise ApiError(409, f"担保状态为 {r['status']}，仅有效（HELD）担保可以取消")
+            conn.execute(
+                "UPDATE guarantees SET status='CANCELLED', cancelled_at=?, updated_at=? "
+                "WHERE guarantee_id=?",
+                (now, now, guarantee_id),
+            )
+            conn.execute("UPDATE groups SET status='CANCELLED' WHERE group_id=?", (r["group_id"],))
+            self.log(conn, "GUARANTEE_CANCELLED",
+                     f"担保 {guarantee_id} 取消：{reason or '前台操作'}，释放其承诺容量",
+                     group_id=r["group_id"])
+            return self.guarantee_view(conn, self.get_guarantee(conn, guarantee_id))
+
+    def check_in_guarantee(self, guarantee_id, room_id=None):
+        """住客实际到店：把担保落定为现有实际入住（同一事务，不重复占房、无支付）。"""
+        with self.db.tx() as conn:
+            r = self.get_guarantee(conn, guarantee_id)
+            now = self.now(conn)
+            now_dt = parse_dt(now)
+            if r["status"] != "HELD":
+                raise ApiError(409, f"担保状态为 {r['status']}，只有有效（HELD）担保能办理入住")
+            if now_dt < parse_dt(r["arrival_time"]):
+                raise ApiError(
+                    409,
+                    f"未到约定到店时间 {r['arrival_time']}（当前 {now}），暂不能入住；担保保留",
+                )
+            if now_dt >= parse_dt(r["departure_time"]):
+                raise ApiError(
+                    409,
+                    f"已过约定离店时间 {r['departure_time']}，担保已/将自然失效，不能办理入住",
+                )
+
+            req_type, req_feats = r["room_type"], json.loads(r["features"] or "[]")
+            dep_dt = parse_dt(r["departure_time"])
+            occ = self.occupancy(conn)
+            reserved = self.reserved_rooms(conn)
+            reasons = []
+
+            def room_usable(room):
+                errs = []
+                rid = room["room_id"]
+                if req_type and room["room_type"] != req_type:
+                    errs.append(f"房型不符（要求 {req_type}，实际 {room['room_type'] or '不限'}）")
+                have = set(json.loads(room["features"] or "[]"))
+                missing = [f for f in req_feats if f not in have]
+                if missing:
+                    errs.append(f"缺少设施：{'/'.join(missing)}")
+                if occ.get(rid):
+                    errs.append(f"房间实际被住客组 {occ[rid]} 占用，并非空闲")
+                if not room["clean"]:
+                    errs.append("房间尚未清洁")
+                if room["blocked"]:
+                    errs.append(f"房间被房务封锁（{room['block_reason'] or '未说明'}）")
+                if rid in reserved:
+                    errs.append(f"房间已被未完结换房批次 {reserved[rid]} 保留")
+                c = self.arrival_conflict(conn, rid, r["departure_time"])
+                if c:
+                    errs.append(
+                        f"房间在至计划离店 {r['departure_time']} 前已有确定到达 "
+                        f"{c['group_id']}（{c['arrival_time']}）"
+                    )
+                return errs
+
+            def others_still_feasible(candidate):
+                """落定 candidate 后，其余 HELD 担保是否仍能同时兑现。"""
+                try:
+                    self.assert_guarantees_feasible(
+                        conn,
+                        exclude_guarantee_id=guarantee_id,
+                        extra_fixed=[(candidate, MIN_DT, dep_dt)],
+                    )
+                except ApiError as e:
+                    detail = e.detail if isinstance(e.detail, list) else [str(e.detail)]
+                    return False, "；".join(detail)
+                return True, ""
+
+            if room_id is not None:
+                room = self.get_room(conn, room_id)
+                errs = room_usable(room)
+                if errs:
+                    # 显式指定的房间不可用：暂不能入住，保留担保并返回原因，不静默换房
+                    self.log(conn, "GUARANTEE_CHECKIN_BLOCKED",
+                             f"担保 {guarantee_id} 指定房 {room_id} 不可入住：{'；'.join(errs)}；担保保留",
+                             group_id=r["group_id"], room_id=room_id)
+                    raise ApiError(409, {"guarantee_id": guarantee_id,
+                                        "room_id": room_id, "reasons": errs})
+                ok, why = others_still_feasible(room_id)
+                if not ok:
+                    msg = [f"指定房 {room_id} 落定后其余担保将无法兑现：{why}"]
+                    self.log(conn, "GUARANTEE_CHECKIN_BLOCKED",
+                             f"担保 {guarantee_id} 暂不能入住：{msg[0]}；担保保留",
+                             group_id=r["group_id"], room_id=room_id)
+                    raise ApiError(409, {"guarantee_id": guarantee_id,
+                                        "room_id": room_id, "reasons": msg})
+                chosen = room_id
+            else:
+                # 未指定房：枚举当前物理可用的符合条件房间，
+                # 选一间“落定后其余担保仍可兑现”的房，判断与生效一致。
+                usable = [room["room_id"]
+                          for room in conn.execute("SELECT * FROM rooms ORDER BY room_id")
+                          if not room_usable(room)]
+                if not usable:
+                    reasons.append("当前没有实际空闲、已清洁、未封锁、未被保留且符合房型设施要求的房间")
+                    self.log(conn, "GUARANTEE_CHECKIN_BLOCKED",
+                             f"担保 {guarantee_id} 暂不能入住：{'；'.join(reasons)}；担保保留",
+                             group_id=r["group_id"])
+                    raise ApiError(409, {"guarantee_id": guarantee_id, "reasons": reasons})
+                chosen, blocked_detail = None, []
+                for cand in usable:
+                    ok, why = others_still_feasible(cand)
+                    if ok:
+                        chosen = cand
+                        break
+                    blocked_detail.append(f"房 {cand}：{why}")
+                if chosen is None:
+                    reasons.append("所有当前可用房间落定后都会使其余已承诺担保无法兑现，暂不能入住")
+                    reasons.extend(blocked_detail)
+                    self.log(conn, "GUARANTEE_CHECKIN_BLOCKED",
+                             f"担保 {guarantee_id} 暂不能入住：{'；'.join(reasons)}；担保保留",
+                             group_id=r["group_id"])
+                    raise ApiError(409, {"guarantee_id": guarantee_id, "reasons": reasons})
+
+            # 同一次办理：担保 -> 实际入住，组转 IN_HOUSE，担保转 CHECKED_IN，不产生第二条占用
+            conn.execute(
+                "UPDATE groups SET status='IN_HOUSE', current_room_id=?, "
+                "assigned_room_id=NULL, arrival_time=NULL WHERE group_id=?",
+                (chosen, r["group_id"]),
+            )
+            conn.execute(
+                "UPDATE guarantees SET status='CHECKED_IN', checked_in_room_id=?, "
+                "checked_in_at=?, updated_at=? WHERE guarantee_id=?",
+                (chosen, now, now, guarantee_id),
+            )
+            self.log(conn, "GUARANTEE_CHECKED_IN",
+                     f"担保 {guarantee_id} 落定办理入住：住客组 {r['group_id']} 入住房 {chosen}，"
+                     f"担保同时转为实际入住，无支付环节",
+                     group_id=r["group_id"], room_id=chosen)
+            return {
+                "guarantee_id": guarantee_id,
+                "group_id": r["group_id"],
+                "status": "CHECKED_IN",
+                "room_id": chosen,
+                "checked_in_at": now,
+                "planned_departure": r["departure_time"],
+                "group": self.group_view(conn, self.get_group(conn, r["group_id"])),
             }
 
     # ---------------- 房务 ----------------
@@ -486,9 +953,25 @@ class HotelService:
         positions = {gid: grows[gid]["current_room_id"] for gid in seen_g}
         targets = {gid: tgt for gid, tgt in pairs}
         try:
-            return plan_steps(positions, targets, bufs)
+            planned = plan_steps(positions, targets, bufs)
         except PlanError as e:
             raise ApiError(422, [str(e)])
+
+        # 新增/变更换房占用与保留不能挤掉已承诺担保：
+        # 最终目标房保留至对应组计划离店、周转房保留至本批最晚计划离店。
+        # 排除自身批次（改期/重排场景），并补入本批新的固定时段试算。
+        extra_fixed = [(tgt, MIN_DT, parse_dt(grows[gid]["planned_departure"]))
+                       for gid, tgt in pairs]
+        for b in bufs:
+            extra_fixed.append((b, MIN_DT, parse_dt(max_dep)))
+        try:
+            self.assert_guarantees_feasible(
+                conn, extra_fixed=extra_fixed, exclude_batch_id=exclude_batch_id
+            )
+        except ApiError as e:
+            detail = e.detail if isinstance(e.detail, list) else [str(e.detail)]
+            raise ApiError(422, [f"换房安排会挤掉已承诺的住宿担保：{d}" for d in detail])
+        return planned
 
     # ---------------- 批次 ----------------
 
@@ -784,6 +1267,23 @@ class HotelService:
                          batch_id, step["group_id"], step["to_room_id"])
                 raise ApiError(409, failures)
 
+            # 实际交接落定前重算担保容量：换入房计至该组计划离店，不能挤掉已承诺担保
+            try:
+                self.assert_guarantees_feasible(
+                    conn,
+                    extra_fixed=[(step["to_room_id"], MIN_DT, parse_dt(g["planned_departure"]))],
+                )
+            except ApiError as e:
+                detail = e.detail if isinstance(e.detail, list) else [str(e.detail)]
+                msg = [f"交接会挤掉已承诺的住宿担保：{d}" for d in detail]
+                conn.execute(
+                    "UPDATE steps SET status='PENDING', initiated_at=NULL, last_failure=? WHERE step_id=?",
+                    ("；".join(msg), step_id),
+                )
+                self.log(conn, "CONFIRM_FAILED", "；".join(msg),
+                         batch_id, step["group_id"], step["to_room_id"])
+                raise ApiError(409, msg)
+
             # 应用交接：账面房间变更，腾出房间转未清洁
             conn.execute(
                 "UPDATE steps SET status='CONFIRMED', confirmed_at=?, last_failure=NULL WHERE step_id=?",
@@ -987,15 +1487,40 @@ class HotelService:
                          group_id=g["group_id"], room_id=room_id)
                 arrived.append({"group_id": g["group_id"], "room_id": room_id})
 
+            # 担保不随时钟自动入住：到约定离店时间仍未办理入住的 HELD 担保自然失效
+            expired_guarantees = []
+            for gr in conn.execute(
+                "SELECT * FROM guarantees WHERE status='HELD' AND departure_time<=? "
+                "ORDER BY departure_time, guarantee_id",
+                (new_str,),
+            ):
+                conn.execute(
+                    "UPDATE guarantees SET status='EXPIRED', expired_at=departure_time, "
+                    "updated_at=? WHERE guarantee_id=?",
+                    (new_str, gr["guarantee_id"]),
+                )
+                conn.execute(
+                    "UPDATE groups SET status='EXPIRED' WHERE group_id=?", (gr["group_id"],)
+                )
+                self.log(conn, "GUARANTEE_EXPIRED",
+                         f"担保 {gr['guarantee_id']} 到约定离店时间 {gr['departure_time']} "
+                         f"仍未办理入住，自然失效，释放承诺容量",
+                         group_id=gr["group_id"])
+                expired_guarantees.append({
+                    "guarantee_id": gr["guarantee_id"], "group_id": gr["group_id"],
+                    "expired_at": gr["departure_time"],
+                })
+
             conn.execute("UPDATE clock SET now=? WHERE id=1", (new_str,))
             self.log(conn, "TIME_ADVANCED",
                      f"模拟时间推进至 {new_str}：离店 {len(departed)}，到达 {len(arrived)}，"
-                     f"到达受阻 {len(conflicts)}")
+                     f"到达受阻 {len(conflicts)}，担保失效 {len(expired_guarantees)}")
             return {
                 "now": new_str,
                 "departed": departed,
                 "arrived": arrived,
                 "arrival_conflicts": conflicts,
+                "expired_guarantees": expired_guarantees,
             }
 
     # ---------------- 事件查询 ----------------

@@ -14,12 +14,34 @@ CREATE TABLE IF NOT EXISTS clock (
 );
 
 -- 房间：clean 表示“可交付下一组”的清洁回执状态；blocked 为房务临时封锁
+-- room_type 为房型；features 为该房具备的设施（JSON 字符串数组）
 CREATE TABLE IF NOT EXISTS rooms (
   room_id TEXT PRIMARY KEY,
   clean INTEGER NOT NULL DEFAULT 1,
   blocked INTEGER NOT NULL DEFAULT 0,
   block_reason TEXT,
-  blocked_at TEXT
+  blocked_at TEXT,
+  room_type TEXT,
+  features TEXT NOT NULL DEFAULT '[]'
+);
+
+-- 住宿担保（不锁房号的到店承诺）
+-- status: HELD(有效担保) / CHECKED_IN(已办理入住) / CANCELLED(已取消) / EXPIRED(到期未入住自然失效)
+-- 区间为半开 [arrival_time, departure_time)；HELD 担保参与全局容量兑现判定
+CREATE TABLE IF NOT EXISTS guarantees (
+  guarantee_id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  room_type TEXT,
+  features TEXT NOT NULL DEFAULT '[]',
+  arrival_time TEXT NOT NULL,
+  departure_time TEXT NOT NULL,
+  checked_in_room_id TEXT,
+  checked_in_at TEXT,
+  cancelled_at TEXT,
+  expired_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
 );
 
 -- 住客组（入住单）：主客与同行人作为一组，绝不拆开
@@ -111,8 +133,17 @@ class Database:
         self.lock = threading.RLock()
         with self.conn:
             self.conn.executescript(SCHEMA)
+            self._migrate()
             if self.conn.execute("SELECT 1 FROM clock WHERE id=1").fetchone() is None:
                 self.conn.execute("INSERT INTO clock(id, now) VALUES (1, ?)", (sim_start,))
+
+    def _migrate(self):
+        """对升级前已存在的库做幂等补列（SQLite 无 IF NOT EXISTS ADD COLUMN）。"""
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(rooms)")}
+        if "room_type" not in cols:
+            self.conn.execute("ALTER TABLE rooms ADD COLUMN room_type TEXT")
+        if "features" not in cols:
+            self.conn.execute("ALTER TABLE rooms ADD COLUMN features TEXT NOT NULL DEFAULT '[]'")
 
     @contextmanager
     def tx(self):

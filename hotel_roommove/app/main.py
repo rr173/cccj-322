@@ -27,6 +27,8 @@ DEFAULT_SIM_START = "2026-11-27T09:00:00"
 class RoomIn(BaseModel):
     room_id: str
     clean: bool = True
+    room_type: Optional[str] = None
+    features: list[str] = Field(default_factory=list)
 
 
 class GroupIn(BaseModel):
@@ -38,6 +40,30 @@ class GroupIn(BaseModel):
     current_room_id: Optional[str] = None      # in_house 必填
     assigned_room_id: Optional[str] = None     # due_in 必填
     arrival_time: Optional[str] = None         # due_in 必填
+
+
+class GuaranteeIn(BaseModel):
+    guarantee_id: Optional[str] = None
+    group_id: Optional[str] = None
+    primary_guest: str
+    companions: list[str] = Field(default_factory=list)
+    arrival_time: str
+    departure_time: str
+    room_type: Optional[str] = None
+    features: list[str] = Field(default_factory=list)
+
+
+class GuaranteeRescheduleIn(BaseModel):
+    arrival_time: str
+    departure_time: str
+
+
+class GuaranteeCancelIn(BaseModel):
+    reason: Optional[str] = None
+
+
+class GuaranteeCheckInIn(BaseModel):
+    room_id: Optional[str] = None              # 可指定符合条件的房间；省略则系统选房
 
 
 class AssignmentIn(BaseModel):
@@ -103,7 +129,7 @@ def create_app(db_path: str = "hotel.db", sim_start: str = DEFAULT_SIM_START) ->
     # ----- 房间 -----
     @app.post("/rooms", status_code=201)
     def create_room(p: RoomIn):
-        return svc.create_room(p.room_id, p.clean)
+        return svc.create_room(p.room_id, p.clean, p.room_type, p.features)
 
     @app.get("/rooms")
     def list_rooms():
@@ -129,6 +155,31 @@ def create_app(db_path: str = "hotel.db", sim_start: str = DEFAULT_SIM_START) ->
     @app.get("/guest-view/{group_id}")
     def guest_view(group_id: str):
         return svc.guest_view(group_id)
+
+    # ----- 住宿担保 -----
+    @app.post("/guarantees", status_code=201)
+    def create_guarantee(p: GuaranteeIn):
+        return svc.create_guarantee(p)
+
+    @app.get("/guarantees")
+    def list_guarantees(status: Optional[str] = None):
+        return svc.list_guarantees(status)
+
+    @app.get("/guarantees/{guarantee_id}")
+    def get_guarantee(guarantee_id: str):
+        return svc.get_guarantee_view(guarantee_id)
+
+    @app.post("/guarantees/{guarantee_id}/reschedule")
+    def reschedule_guarantee(guarantee_id: str, p: GuaranteeRescheduleIn):
+        return svc.reschedule_guarantee(guarantee_id, p.arrival_time, p.departure_time)
+
+    @app.post("/guarantees/{guarantee_id}/cancel")
+    def cancel_guarantee(guarantee_id: str, p: GuaranteeCancelIn):
+        return svc.cancel_guarantee(guarantee_id, p.reason)
+
+    @app.post("/guarantees/{guarantee_id}/check-in")
+    def check_in_guarantee(guarantee_id: str, p: GuaranteeCheckInIn):
+        return svc.check_in_guarantee(guarantee_id, p.room_id)
 
     # ----- 房务 -----
     @app.post("/housekeeping/clean")
