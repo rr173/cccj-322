@@ -122,6 +122,96 @@ CREATE TABLE IF NOT EXISTS events (
   room_id TEXT,
   detail TEXT
 );
+
+-- ===== 夜间房费日结 =====
+-- 启用信息：启用时刻之前不补造账单，只结“截止时刻晚于启用时刻”的营业日
+CREATE TABLE IF NOT EXISTS billing_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+-- 实际占房时段：每次实际住处变化（入住/到达/换房确认/离店）记录一段。
+-- 快照规则见 app/billing.py：营业日 D 取 D+1 零点前一刻的实际占房。
+CREATE TABLE IF NOT EXISTS occupancy_periods (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id TEXT NOT NULL,
+  room_id TEXT NOT NULL,
+  start_at TEXT NOT NULL,
+  end_at TEXT,                 -- NULL 表示仍实际占用
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_occ_group ON occupancy_periods(group_id, start_at);
+CREATE INDEX IF NOT EXISTS idx_occ_room ON occupancy_periods(room_id, start_at);
+
+-- 营业日 + 房间的房价（当前版本）。金额为非负整数分。
+CREATE TABLE IF NOT EXISTS room_prices (
+  business_date TEXT NOT NULL,
+  room_id TEXT NOT NULL,
+  price_cents INTEGER NOT NULL,
+  version INTEGER NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (business_date, room_id)
+);
+
+-- 房价版本历史（人工登记与更正都留版本，便于追溯“账单显示的当前价格版本”）
+CREATE TABLE IF NOT EXISTS room_price_versions (
+  business_date TEXT NOT NULL,
+  room_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  price_cents INTEGER NOT NULL,
+  source TEXT NOT NULL,        -- MANUAL / CORRECTION
+  operation_id TEXT,
+  reason TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (business_date, room_id, version)
+);
+
+-- 日结账单：一个营业日只允许一张（business_date UNIQUE 是并发/重启的最终防线）
+CREATE TABLE IF NOT EXISTS bills (
+  bill_id TEXT PRIMARY KEY,
+  business_date TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL,
+  cutoff_at TEXT NOT NULL,
+  currency TEXT NOT NULL DEFAULT 'CNY',
+  created_at TEXT NOT NULL
+);
+
+-- 原始房费明细：保留原营业日、入住单、实际房号、记账金额与记账时价格版本
+CREATE TABLE IF NOT EXISTS bill_lines (
+  line_id TEXT PRIMARY KEY,
+  bill_id TEXT NOT NULL,
+  business_date TEXT NOT NULL,
+  group_id TEXT NOT NULL,
+  room_id TEXT NOT NULL,
+  price_cents INTEGER NOT NULL,
+  price_version INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_bill_lines_bill_group ON bill_lines(bill_id, group_id);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_bill_lines_bill_room ON bill_lines(bill_id, room_id);
+
+-- 价格更正：只追加“新旧差额”，绝不覆盖原账或既有更正；operation_id 幂等
+CREATE TABLE IF NOT EXISTS bill_corrections (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  correction_id TEXT NOT NULL UNIQUE,
+  operation_id TEXT NOT NULL UNIQUE,
+  bill_id TEXT NOT NULL,
+  business_date TEXT NOT NULL,
+  room_id TEXT NOT NULL,
+  group_id TEXT NOT NULL,
+  old_price_cents INTEGER NOT NULL,
+  new_price_cents INTEGER NOT NULL,
+  delta_cents INTEGER NOT NULL,
+  old_version INTEGER NOT NULL,
+  new_version INTEGER NOT NULL,
+  reason TEXT,
+  request_fingerprint TEXT NOT NULL,
+  net_after_cents INTEGER NOT NULL,
+  bill_net_after_cents INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_corrections_bill ON bill_corrections(bill_id, room_id);
+CREATE INDEX IF NOT EXISTS idx_corrections_group ON bill_corrections(group_id);
 """
 
 
@@ -136,6 +226,28 @@ class Database:
             self._migrate()
             if self.conn.execute("SELECT 1 FROM clock WHERE id=1").fetchone() is None:
                 self.conn.execute("INSERT INTO clock(id, now) VALUES (1, ?)", (sim_start,))
+            self._init_billing()
+
+    def _init_billing(self):
+        """房费日结启用：记录启用时刻；旧库升级时按当前实际占房接续。
+
+        只在首次启用时执行：
+        ① enabled_at = 启用当时的模拟时钟；更早营业日（截止时刻不晚于它）不予结账，
+           不补造启用前的记录；
+        ② 为当前在店组从启用时刻起开放占房时段，结账从此刻接续。
+        """
+        from .billing import repair_open_occupancy
+
+        row = self.conn.execute(
+            "SELECT value FROM billing_meta WHERE key='enabled_at'"
+        ).fetchone()
+        if row is not None:
+            return
+        now = self.conn.execute("SELECT now FROM clock WHERE id=1").fetchone()["now"]
+        self.conn.execute(
+            "INSERT INTO billing_meta(key, value) VALUES ('enabled_at', ?)", (now,)
+        )
+        repair_open_occupancy(self.conn, now)
 
     def _migrate(self):
         """对升级前已存在的库做幂等补列（SQLite 无 IF NOT EXISTS ADD COLUMN）。"""

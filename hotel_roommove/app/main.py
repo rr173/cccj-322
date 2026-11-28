@@ -96,6 +96,29 @@ class AdvanceIn(BaseModel):
     minutes: Optional[int] = None   # 或前进若干分钟
 
 
+class RoomPriceItemIn(BaseModel):
+    room_id: str
+    price_cents: int               # 非负整数分；零价是有效价格，不是缺价
+
+
+class RoomPricesIn(BaseModel):
+    business_date: str             # YYYY-MM-DD
+    prices: list[RoomPriceItemIn]
+
+
+class BillSettleIn(BaseModel):
+    business_date: str             # 要结账的营业日 YYYY-MM-DD
+
+
+class CorrectChargeIn(BaseModel):
+    business_date: str             # 原账所在营业日 YYYY-MM-DD
+    room_id: str                   # 原账房号
+    expected_version: int          # 账单显示的当前价格版本
+    new_price_cents: int           # 新价格（非负整数分）
+    operation_id: str              # 操作编号（幂等）
+    reason: Optional[str] = None
+
+
 # ---------- 应用工厂 ----------
 
 def create_app(db_path: str = "hotel.db", sim_start: str = DEFAULT_SIM_START) -> FastAPI:
@@ -226,6 +249,48 @@ def create_app(db_path: str = "hotel.db", sim_start: str = DEFAULT_SIM_START) ->
     @app.post("/batches/{batch_id}/cancel")
     def cancel_batch(batch_id: str):
         return svc.cancel_batch(batch_id)
+
+    # ----- 夜间房费日结 -----
+    @app.get("/billing")
+    def billing_status():
+        return svc.billing_status()
+
+    @app.post("/billing/prices")
+    def set_prices(p: RoomPricesIn):
+        return svc.set_room_prices(p.business_date, [i.model_dump() for i in p.prices])
+
+    @app.get("/billing/prices")
+    def list_prices(business_date: Optional[str] = None, room_id: Optional[str] = None):
+        return svc.list_room_prices(business_date, room_id)
+
+    @app.post("/billing/settle")
+    def settle_day(p: BillSettleIn):
+        return svc.settle_day(p.business_date)
+
+    @app.get("/billing/bills")
+    def list_bills():
+        return svc.list_bills()
+
+    @app.get("/billing/bills/{business_date}")
+    def get_bill(business_date: str):
+        return svc.get_bill(business_date)
+
+    @app.get("/billing/groups/{group_id}")
+    def group_bill(group_id: str):
+        return svc.group_bill(group_id)
+
+    @app.post("/billing/corrections")
+    def correct_charge(p: CorrectChargeIn):
+        return svc.correct_charge(
+            p.business_date, p.room_id, p.expected_version, p.new_price_cents,
+            p.operation_id, p.reason,
+        )
+
+    @app.get("/billing/corrections")
+    def list_corrections(business_date: Optional[str] = None,
+                         group_id: Optional[str] = None,
+                         room_id: Optional[str] = None):
+        return svc.list_corrections(business_date, group_id, room_id)
 
     # ----- 事件审计 -----
     @app.get("/events")

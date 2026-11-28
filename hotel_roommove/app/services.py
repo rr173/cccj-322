@@ -17,6 +17,8 @@ import uuid
 from datetime import datetime, timedelta
 
 from .allocations import FeasibilityError, evaluate_guarantees
+from .billing import close_occupancy, move_occupancy, open_occupancy
+from .billing_ops import BillingOpsMixin
 from .errors import ApiError
 from .planner import PlanError, plan_steps
 
@@ -41,7 +43,7 @@ def fmt(dt: datetime) -> str:
     return dt.isoformat(timespec="seconds")
 
 
-class HotelService:
+class HotelService(BillingOpsMixin):
     def __init__(self, db):
         self.db = db
 
@@ -421,6 +423,9 @@ class HotelService:
                     now,
                 ),
             )
+            if status == "IN_HOUSE":
+                # 直接入住即改变实际住处：为房费日结记录实际占房时段
+                open_occupancy(conn, gid, cur, now, now)
             self.log(conn, "GROUP_CREATED", f"住客组 {gid}（{p.primary_guest} 一行）建档：{status}",
                      group_id=gid, room_id=cur or assigned)
             return self.group_view(conn, self.get_group(conn, gid))
@@ -772,6 +777,8 @@ class HotelService:
                 "assigned_room_id=NULL, arrival_time=NULL WHERE group_id=?",
                 (chosen, r["group_id"]),
             )
+            # 担保入住改变实际住处：记录实际占房时段
+            open_occupancy(conn, r["group_id"], chosen, now, now)
             conn.execute(
                 "UPDATE guarantees SET status='CHECKED_IN', checked_in_room_id=?, "
                 "checked_in_at=?, updated_at=? WHERE guarantee_id=?",
@@ -1291,6 +1298,8 @@ class HotelService:
             )
             conn.execute("UPDATE groups SET current_room_id=? WHERE group_id=?",
                          (step["to_room_id"], step["group_id"]))
+            # 已确认换房改变实际住处：同一时刻结束旧占房、开启新占房
+            move_occupancy(conn, step["group_id"], step["to_room_id"], now, now)
             conn.execute("UPDATE rooms SET clean=0 WHERE room_id=?", (step["from_room_id"],))
             self.hk_log(conn, step["from_room_id"], "VACATED",
                         f"住客组 {step['group_id']} 换出，房间转未清洁")
@@ -1431,24 +1440,28 @@ class HotelService:
         if (to is None) == (minutes is None):
             raise ApiError(400, "请且仅请提供 to（目标时间）或 minutes（前进分钟数）之一")
         with self.db.tx() as conn:
-            cur = parse_dt(self.now(conn))
-            new = parse_dt(to, "目标时间") if to is not None else cur + timedelta(minutes=minutes)
-            if new < cur:
+            cur_dt = parse_dt(self.now(conn))
+            new = parse_dt(to, "目标时间") if to is not None else cur_dt + timedelta(minutes=minutes)
+            if new < cur_dt:
                 raise ApiError(400, "模拟时间不可回退")
             new_str = fmt(new)
+            cur_str = fmt(cur_dt)
             departed, arrived, conflicts = [], [], []
 
-            # 先处理离店：计划离店时间已过的在店住客组离店，房间转未清洁
+            # 先处理离店：计划离店时间已过的在店住客组离店，房间转未清洁。
+            # 自动离店按入住单的离店时刻生效，但不能早于本次推进的起点（跨越多晚时取最大值）。
             for g in conn.execute(
                 "SELECT * FROM groups WHERE status='IN_HOUSE' AND planned_departure<=? "
                 "ORDER BY planned_departure",
                 (new_str,),
             ):
+                actual_dep = g["planned_departure"] if g["planned_departure"] >= cur_str else cur_str
                 conn.execute(
                     "UPDATE groups SET status='DEPARTED', last_room_id=current_room_id, "
                     "current_room_id=NULL, departed_at=? WHERE group_id=?",
-                    (g["planned_departure"], g["group_id"]),
+                    (actual_dep, g["group_id"]),
                 )
+                close_occupancy(conn, g["group_id"], actual_dep)
                 conn.execute("UPDATE rooms SET clean=0 WHERE room_id=?", (g["current_room_id"],))
                 self.hk_log(conn, g["current_room_id"], "VACATED",
                             f"住客组 {g['group_id']} 离店，房间转未清洁")
@@ -1456,9 +1469,11 @@ class HotelService:
                          f"住客组 {g['group_id']} 离店，房间 {g['current_room_id']} 转未清洁",
                          group_id=g["group_id"], room_id=g["current_room_id"])
                 departed.append({"group_id": g["group_id"], "room_id": g["current_room_id"],
-                                 "departed_at": g["planned_departure"]})
+                                 "departed_at": actual_dep})
 
-            # 再处理到达：确定到达计划到点，房间须空、已清洁、未封锁
+            # 再处理到达：确定到达计划到点，房间须空、已清洁、未封锁。
+            # 成功自动到达按本次推进的目标时刻生效（不是计划到达时刻）——跨越整段推进时
+            # 占房时段以本次推进为准，正好落在“零点前一刻”的实际占房口径内。
             for g in conn.execute(
                 "SELECT * FROM groups WHERE status='DUE_IN' AND arrival_time<=? ORDER BY arrival_time",
                 (new_str,),
@@ -1483,6 +1498,8 @@ class HotelService:
                     "UPDATE groups SET status='IN_HOUSE', current_room_id=? WHERE group_id=?",
                     (room_id, g["group_id"]),
                 )
+                # 成功到达按本次推进的目标时刻生效并记录实际占房
+                open_occupancy(conn, g["group_id"], room_id, new_str, new_str)
                 self.log(conn, "GROUP_ARRIVED", f"住客组 {g['group_id']} 到达入住 {room_id}",
                          group_id=g["group_id"], room_id=room_id)
                 arrived.append({"group_id": g["group_id"], "room_id": room_id})
