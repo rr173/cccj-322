@@ -21,6 +21,7 @@ from .billing import close_occupancy, move_occupancy, open_occupancy
 from .billing_ops import BillingOpsMixin
 from .errors import ApiError
 from .planner import PlanError, plan_steps
+from .settlement_ops import SettlementOpsMixin
 
 ACTIVE_BATCH = ("PLANNED", "IN_PROGRESS")
 ACTIVE_GUARANTEE = ("HELD",)
@@ -43,7 +44,7 @@ def fmt(dt: datetime) -> str:
     return dt.isoformat(timespec="seconds")
 
 
-class HotelService(BillingOpsMixin):
+class HotelService(BillingOpsMixin, SettlementOpsMixin):
     def __init__(self, db):
         self.db = db
 

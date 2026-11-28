@@ -13,13 +13,20 @@ from typing import Literal, Optional
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .db import Database
 from .errors import ApiError
 from .services import HotelService
 
 DEFAULT_SIM_START = "2026-11-27T09:00:00"
+
+
+def reject_bool(value, name):
+    """金额/额度字段必须是真正的整数：JSON true/false 不是整数分。"""
+    if isinstance(value, bool):
+        raise ValueError(f"{name}必须是整数，不能是布尔值")
+    return value
 
 
 # ---------- 请求模型 ----------
@@ -117,6 +124,48 @@ class CorrectChargeIn(BaseModel):
     new_price_cents: int           # 新价格（非负整数分）
     operation_id: str              # 操作编号（幂等）
     reason: Optional[str] = None
+
+
+# ----- 公司/住客结算 -----
+
+class CompanyIn(BaseModel):
+    company_id: str
+    name: Optional[str] = None
+    credit_limit_cents: int        # 挂账额度（非负整数分）
+
+    @field_validator("credit_limit_cents", mode="before")
+    @classmethod
+    def _not_bool(cls, v):
+        return reject_bool(v, "挂账额度")
+
+
+class CreditLimitIn(BaseModel):
+    credit_limit_cents: int        # 新额度（不能为负，且不能低于已占用额）
+
+    @field_validator("credit_limit_cents", mode="before")
+    @classmethod
+    def _not_bool(cls, v):
+        return reject_bool(v, "挂账额度")
+
+
+class DraftLineIn(BaseModel):
+    line_id: str                   # 已日结房费明细 id
+    company_cap_cents: int         # 该笔约定的公司承担上限（非负整数分）
+
+    @field_validator("company_cap_cents", mode="before")
+    @classmethod
+    def _not_bool(cls, v):
+        return reject_bool(v, "公司承担上限")
+
+
+class SettlementDraftIn(BaseModel):
+    group_id: str
+    company_id: str
+    lines: list[DraftLineIn]       # 一笔或多笔尚未签发的日结房费
+
+
+class TopupIn(BaseModel):
+    operation_id: str              # 补差操作编号（全局幂等）
 
 
 # ---------- 应用工厂 ----------
@@ -291,6 +340,63 @@ def create_app(db_path: str = "hotel.db", sim_start: str = DEFAULT_SIM_START) ->
                          group_id: Optional[str] = None,
                          room_id: Optional[str] = None):
         return svc.list_corrections(business_date, group_id, room_id)
+
+    # ----- 公司/住客结算 -----
+    @app.post("/settlement/companies", status_code=201)
+    def register_company(p: CompanyIn):
+        return svc.register_company(p.company_id, p.credit_limit_cents, p.name)
+
+    @app.get("/settlement/companies")
+    def list_companies():
+        return svc.list_companies()
+
+    @app.get("/settlement/companies/{company_id}")
+    def get_company(company_id: str):
+        return svc.get_company(company_id)
+
+    @app.post("/settlement/companies/{company_id}/credit-limit")
+    def update_credit_limit(company_id: str, p: CreditLimitIn):
+        return svc.update_credit_limit(company_id, p.credit_limit_cents)
+
+    @app.post("/settlement/drafts", status_code=201)
+    def prepare_draft(p: SettlementDraftIn):
+        return svc.prepare_settlement_draft(
+            p.group_id, p.company_id, [i.model_dump() for i in p.lines]
+        )
+
+    @app.get("/settlement/drafts")
+    def list_drafts(group_id: Optional[str] = None, company_id: Optional[str] = None,
+                    status: Optional[str] = None):
+        return svc.list_drafts(group_id, company_id, status)
+
+    @app.get("/settlement/drafts/{draft_id}")
+    def get_draft(draft_id: str):
+        return svc.get_draft(draft_id)
+
+    @app.post("/settlement/drafts/{draft_id}/cancel")
+    def cancel_draft(draft_id: str):
+        return svc.cancel_settlement_draft(draft_id)
+
+    @app.post("/settlement/drafts/{draft_id}/issue")
+    def issue_draft(draft_id: str):
+        return svc.issue_settlement_draft(draft_id)
+
+    @app.post("/settlement/vouchers/{voucher_id}/topup")
+    def issue_topup(voucher_id: str, p: TopupIn):
+        return svc.issue_topup(voucher_id, p.operation_id)
+
+    @app.get("/settlement/vouchers")
+    def list_vouchers(group_id: Optional[str] = None, company_id: Optional[str] = None,
+                      kind: Optional[str] = None):
+        return svc.list_vouchers(group_id, company_id, kind)
+
+    @app.get("/settlement/vouchers/{voucher_id}")
+    def get_voucher(voucher_id: str):
+        return svc.get_voucher(voucher_id)
+
+    @app.get("/settlement/groups/{group_id}")
+    def group_settlement(group_id: str):
+        return svc.group_settlement(group_id)
 
     # ----- 事件审计 -----
     @app.get("/events")

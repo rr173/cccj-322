@@ -212,6 +212,104 @@ CREATE TABLE IF NOT EXISTS bill_corrections (
 );
 CREATE INDEX IF NOT EXISTS idx_corrections_bill ON bill_corrections(bill_id, room_id);
 CREATE INDEX IF NOT EXISTS idx_corrections_group ON bill_corrections(group_id);
+
+-- ===== 公司/住客结算（只引用已日结房费，不改写日结与更正）=====
+-- 公司挂账额度：全酒店共用，每家公司一行；额度不能为负
+CREATE TABLE IF NOT EXISTS companies (
+  company_id TEXT PRIMARY KEY,
+  name TEXT,
+  credit_limit_cents INTEGER NOT NULL CHECK (credit_limit_cents >= 0),
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- 结算草稿：status DRAFT(有效) / ISSUED(已签发) / CANCELLED(已撤销)
+CREATE TABLE IF NOT EXISTS settlement_drafts (
+  draft_id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL,
+  company_id TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  issued_at TEXT,
+  issued_voucher_id TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_drafts_company ON settlement_drafts(company_id, status);
+CREATE INDEX IF NOT EXISTS idx_drafts_group ON settlement_drafts(group_id, status);
+
+-- 草稿逐笔房费约定：每笔约定公司承担上限（非负），并快照准备时的净额与价格版本；
+-- reserved_cents 为该笔在草稿期间冻结的公司额度 = min(快照净额, 上限)，撤销即归还。
+CREATE TABLE IF NOT EXISTS settlement_draft_lines (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  draft_id TEXT NOT NULL,
+  line_id TEXT NOT NULL,
+  company_cap_cents INTEGER NOT NULL CHECK (company_cap_cents >= 0),
+  snapshot_net_cents INTEGER NOT NULL CHECK (snapshot_net_cents >= 0),
+  snapshot_price_version INTEGER NOT NULL,
+  reserved_cents INTEGER NOT NULL CHECK (reserved_cents >= 0),
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_draft_line ON settlement_draft_lines(draft_id, line_id);
+
+-- 有效草稿房费互斥锁：一笔房费至多被一个有效（DRAFT）草稿占用；
+-- 签发/撤销时删除对应锁，已签发房费靠凭证侧部分唯一索引兜底。
+CREATE TABLE IF NOT EXISTS settlement_active_locks (
+  line_id TEXT PRIMARY KEY,
+  draft_id TEXT NOT NULL
+);
+
+-- 结算凭证：一份草稿成功签发对应一份凭证（draft_id 部分唯一，重复签发返回原凭证）；
+-- kind ORIGINAL(原结算) / TOPUP(补差)；补差不关联草稿、带 operation_id 并指向原凭证。
+CREATE TABLE IF NOT EXISTS settlement_vouchers (
+  voucher_id TEXT PRIMARY KEY,
+  draft_id TEXT,
+  group_id TEXT NOT NULL,
+  company_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  operation_id TEXT,
+  original_voucher_id TEXT,
+  currency TEXT NOT NULL DEFAULT 'CNY',
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_voucher_draft
+  ON settlement_vouchers(draft_id) WHERE draft_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_vouchers_company ON settlement_vouchers(company_id);
+CREATE INDEX IF NOT EXISTS idx_vouchers_group ON settlement_vouchers(group_id);
+CREATE INDEX IF NOT EXISTS idx_vouchers_original ON settlement_vouchers(original_voucher_id);
+
+-- 凭证明细：按方（COMPANY/GUEST）逐笔对回原始房费 line_id。
+-- 原结算金额非负；补差金额为差额，可正可负。
+CREATE TABLE IF NOT EXISTS settlement_voucher_lines (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  voucher_id TEXT NOT NULL,
+  line_id TEXT NOT NULL,
+  party TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  business_date TEXT NOT NULL,
+  room_id TEXT NOT NULL,
+  group_id TEXT NOT NULL,
+  amount_cents INTEGER NOT NULL,
+  net_cents INTEGER NOT NULL,
+  company_cap_cents INTEGER NOT NULL,
+  price_version INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_vl_voucher ON settlement_voucher_lines(voucher_id);
+CREATE INDEX IF NOT EXISTS idx_vl_line_party ON settlement_voucher_lines(line_id, party);
+-- 同一笔房费对同一方只能有一笔原结算明细（重复签发的最终防线）
+CREATE UNIQUE INDEX IF NOT EXISTS ux_vl_original_line_party
+  ON settlement_voucher_lines(line_id, party) WHERE kind='ORIGINAL';
+
+-- 补差请求幂等：操作编号全局唯一；同编号+同原结算重试永远返回原结果，
+-- 已完成编号不能用于另一结算。no_delta=1 表示两方各笔均无差额（不出凭证）。
+CREATE TABLE IF NOT EXISTS settlement_topup_requests (
+  operation_id TEXT PRIMARY KEY,
+  original_voucher_id TEXT NOT NULL,
+  request_fingerprint TEXT NOT NULL,
+  result_voucher_id TEXT,
+  no_delta INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
 """
 
 
